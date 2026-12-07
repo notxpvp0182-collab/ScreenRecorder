@@ -118,7 +118,14 @@ public class RecordingManager {
                 videoEncoderThread.setPriority(Thread.NORM_PRIORITY - 1);
                 videoEncoderThread.start();
 
-                setStatus("Recording: " + currentOutputFile.getName(), false);
+                if (ffmpegEncoder.isUsingNativeFFmpeg()) {
+                    setStatus("Recording: " + currentOutputFile.getName(), false);
+                } else {
+                    String why = ffmpegEncoder.getLastError() != null ? ffmpegEncoder.getLastError()
+                            : com.ahmed.screenrecorder.ffmpeg.FFmpegManager.getInstance().getInfo().problem();
+                    ScreenRecorderClient.LOGGER.warn("FFmpeg unavailable, using built-in fallback encoder: {}", why);
+                    setStatus("Recording (FFmpeg unavailable, built-in fallback): " + currentOutputFile.getName(), true);
+                }
             } catch (Exception e) {
                 ScreenRecorderClient.LOGGER.error("Start failed", e);
                 setStatus("Start failed: " + e.getMessage(), true);
@@ -231,6 +238,9 @@ public class RecordingManager {
             }
         } catch (Exception e) {
             ScreenRecorderClient.LOGGER.error("Smooth encoder worker error", e);
+            String reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            setStatus("Encoder error, recording stopped: " + reason, true);
+            stopRecording();
         }
     }
 
@@ -251,8 +261,10 @@ public class RecordingManager {
 
             renderProgressPct.set(85);
             setStatus("Finalizing MP4 Container (85%)...", false);
+            String encoderError = null;
             if (ffmpegEncoder != null) {
                 ffmpegEncoder.stopAndFinalize();
+                encoderError = ffmpegEncoder.getLastError();
                 ffmpegEncoder = null;
             }
 
@@ -261,11 +273,16 @@ public class RecordingManager {
                 double sizeMb = currentOutputFile.length() / (1024.0 * 1024.0);
                 long sec = Math.round(this.finalActiveDurationMs / 1000.0);
                 String savedMsg = String.format("Saved: %s (%ds, %.2f MB)", currentOutputFile.getName(), sec, sizeMb);
-                setStatus(savedMsg, false);
+                if (encoderError != null) savedMsg += " - WARNING: " + encoderError;
+                setStatus(savedMsg, encoderError != null);
+                final String chatMsg = savedMsg; // lambda below needs an effectively final variable
                 MinecraftClient client = MinecraftClient.getInstance();
                 if (client != null && client.player != null) {
-                    client.execute(() -> client.player.sendMessage(Text.literal("§9[OBS] §f" + savedMsg), false));
+                    client.execute(() -> client.player.sendMessage(Text.literal("§9[OBS] §f" + chatMsg), false));
                 }
+            } else if (encoderError != null) {
+                setStatus("Recording failed: " + encoderError, true);
+                ScreenRecorderClient.LOGGER.error("Recording failed: {}", encoderError);
             } else {
                 setStatus("Recording saved.", false);
             }

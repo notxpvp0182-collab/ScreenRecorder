@@ -2,6 +2,7 @@ package com.ahmed.screenrecorder.capture;
 
 import com.ahmed.screenrecorder.ScreenRecorderClient;
 import com.ahmed.screenrecorder.config.RecordingConfig;
+import com.ahmed.screenrecorder.ffmpeg.FFmpegManager;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.BufferedInputStream;
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class NativeFFmpegExtractor {
     private static volatile String cachedWorkingBinary = null;
+    private static volatile String lastFailure = null;
     private static final AtomicBoolean downloading = new AtomicBoolean(false);
 
     public static void warmUpAsync() {
@@ -34,7 +36,22 @@ public class NativeFFmpegExtractor {
         return cachedWorkingBinary;
     }
 
+    private static void announce(String path) {
+        cachedWorkingBinary = path;
+        lastFailure = null;
+        FFmpegManager.getInstance().detectAsync(List.of(path));
+    }
+
     private static void backgroundLocateOrDownload() {
+        if (cachedWorkingBinary != null) return;
+        locateOrDownload();
+        if (cachedWorkingBinary == null && !downloading.get()) {
+            FFmpegManager.getInstance().reportNotFound(lastFailure != null ? lastFailure
+                    : "No FFmpeg found on PATH, in the configured path, or in the engine folder, and the download did not succeed");
+        }
+    }
+
+    private static void locateOrDownload() {
         if (cachedWorkingBinary != null) return;
 
         boolean isWindows = System.getProperty("os.name", "").toLowerCase().contains("win");
@@ -42,11 +59,11 @@ public class NativeFFmpegExtractor {
 
         String cfgBin = RecordingConfig.get().ffmpegPath;
         if (cfgBin != null && !cfgBin.isBlank() && testBinary(cfgBin)) {
-            cachedWorkingBinary = cfgBin;
+            announce(cfgBin);
             return;
         }
         if (testBinary(binaryFileName)) {
-            cachedWorkingBinary = binaryFileName;
+            announce(binaryFileName);
             return;
         }
 
@@ -57,7 +74,7 @@ public class NativeFFmpegExtractor {
             if (bin.exists() && bin.length() > 5 * 1024 * 1024) {
                 makeExecutable(bin, isWindows);
                 if (testBinary(bin.getAbsolutePath())) {
-                    cachedWorkingBinary = bin.getAbsolutePath();
+                    announce(bin.getAbsolutePath());
                     ScreenRecorderClient.LOGGER.info("Active Native FFmpeg binary: {}", cachedWorkingBinary);
                     return;
                 }
@@ -69,14 +86,19 @@ public class NativeFFmpegExtractor {
             String osName = System.getProperty("os.name", "").toLowerCase();
             String arch = System.getProperty("os.arch", "").toLowerCase();
             String url = resolvePlatformFFmpegUrl(osName, arch);
-            if (url == null) return;
+            if (url == null) {
+                lastFailure = "No FFmpeg download is available for this platform (" + osName + " / " + arch + ")";
+                return;
+            }
 
             File storageDir = new File(FabricLoader.getInstance().getConfigDir().toFile(), "obs_ffmpeg_engine");
             storageDir.mkdirs();
             File downloadedFile = new File(storageDir, binaryFileName);
 
             if (!downloadedFile.exists() || downloadedFile.length() < 5 * 1024 * 1024) {
-                downloadBinaryQuietly(url, downloadedFile);
+                if (!downloadBinaryQuietly(url, downloadedFile) && lastFailure == null) {
+                    lastFailure = "FFmpeg download failed from " + url;
+                }
             }
 
             if (downloadedFile.exists() && downloadedFile.length() > 5 * 1024 * 1024) {
@@ -89,7 +111,7 @@ public class NativeFFmpegExtractor {
                         }
                         makeExecutable(targetBin, isWindows);
                         if (testBinary(targetBin.getAbsolutePath())) {
-                            cachedWorkingBinary = targetBin.getAbsolutePath();
+                            announce(targetBin.getAbsolutePath());
                             ScreenRecorderClient.LOGGER.info("Verified Native FFmpeg at: {}", cachedWorkingBinary);
                             return;
                         }
@@ -160,7 +182,8 @@ public class NativeFFmpegExtractor {
                 if (targetFile.exists()) targetFile.delete();
                 return partFile.renameTo(targetFile);
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            lastFailure = "FFmpeg download failed: " + e;
         } finally {
             if (partFile.exists()) partFile.delete();
         }
@@ -177,11 +200,7 @@ public class NativeFFmpegExtractor {
     }
 
     private static boolean testBinary(String binPath) {
-        try {
-            Process p = new ProcessBuilder(binPath, "-version").start();
-            return p.waitFor(1, TimeUnit.SECONDS) && p.exitValue() == 0;
-        } catch (Exception e) {
-            return false;
-        }
+        FFmpegManager.ProcessResult r = FFmpegManager.run(List.of(binPath, "-hide_banner", "-version"), 5000);
+        return r.success() && r.stdout().toLowerCase().contains("ffmpeg version");
     }
 }

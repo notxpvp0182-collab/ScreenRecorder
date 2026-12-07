@@ -8,6 +8,7 @@ import com.ahmed.screenrecorder.util.RecordingFileManager;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -22,6 +23,9 @@ public class ScreenRecorderClient implements ClientModInitializer {
         RecordingConfig.load();
         RecordingFileManager.initDirectory();
         KeybindManager.register();
+        com.ahmed.screenrecorder.ffmpeg.FFmpegManager.getInstance().configureLogging(
+                FabricLoader.getInstance().getGameDir().resolve("logs").resolve("obs"),
+                message -> LOGGER.info(message));
         com.ahmed.screenrecorder.capture.NativeFFmpegExtractor.warmUpAsync();
         com.ahmed.screenrecorder.audio.InGameSoundTracker.register();
 

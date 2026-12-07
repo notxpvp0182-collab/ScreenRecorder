@@ -23,6 +23,18 @@ dependencies {
     modImplementation "com.terraformersmc:modmenu:${project.modmenu_version}"
     implementation include("org.jcodec:jcodec:0.2.5")
     implementation include("org.jcodec:jcodec-javase:0.2.5")
+
+    testImplementation platform("org.junit:junit-bom:5.11.4")
+    testImplementation "org.junit.jupiter:junit-jupiter"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+test {
+    useJUnitPlatform()
+    testLogging {
+        events "passed", "skipped", "failed"
+        showStandardStreams = false
+    }
 }
 
 processResources {

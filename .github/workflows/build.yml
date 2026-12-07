@@ -1,16 +1,33 @@
-name: Build OBS Mod JAR
+name: Build and Verify OBS Mod
 
+# Build + tests + JAR verification run on every push and pull request.
+# A GitHub Release is created ONLY by the separate "release" job below, which
+# runs only after "build" (tests + verification) succeeded, and only for a
+# version tag (v*) or a manual run with publish_release = true.
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "feature/**" ]
+    tags: [ "v*" ]
+  pull_request:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Create a GitHub Release after a successful build and verification"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Tag for the release (example: v1.0.0). Required when publish_release is true"
+        type: string
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      jar_name: ${{ steps.verify.outputs.jar_name }}
 
     steps:
       - name: Checkout Repository
@@ -21,6 +38,12 @@ jobs:
         with:
           java-version: '21'
           distribution: 'temurin'
+
+      - name: Install FFmpeg (so the real-FFmpeg tests run, not skip)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -hide_banner -version | head -1
 
       - name: Generate Official OBS Studio PNG Icon & Clean Resources
         run: |
@@ -63,24 +86,104 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
 
-      - name: Build with Gradle
-        run: gradle build --no-daemon
+      - name: Build and test with Gradle
+        run: gradle build --no-daemon --stacktrace
 
-      - name: Upload Uncompressed JAR Artifact
+      - name: Verify the built JAR
+        id: verify
+        run: |
+          set -euo pipefail
+          NAME=$(grep '^archives_base_name=' gradle.properties | cut -d= -f2)
+          VER=$(grep '^mod_version=' gradle.properties | cut -d= -f2)
+          JAR="build/libs/${NAME}-${VER}.jar"
+          echo "Checking $JAR"
+          test -f "$JAR" || { echo "::error::JAR not found: $JAR"; ls -la build/libs; exit 1; }
+          SIZE=$(stat -c%s "$JAR")
+          echo "size: $SIZE bytes"
+          test "$SIZE" -gt 50000 || { echo "::error::JAR is suspiciously small"; exit 1; }
+          unzip -tq "$JAR" > /dev/null || { echo "::error::JAR is corrupt (zip test failed)"; exit 1; }
+          LIST=$(unzip -Z1 "$JAR")
+          for entry in fabric.mod.json screen_recorder.mixins.json \
+                       com/ahmed/screenrecorder/ScreenRecorderClient.class \
+                       com/ahmed/screenrecorder/ffmpeg/FFmpegManager.class \
+                       com/ahmed/screenrecorder/ffmpeg/EncoderDetector.class; do
+            echo "$LIST" | grep -qx "$entry" || { echo "::error::missing in JAR: $entry"; exit 1; }
+          done
+          echo "$LIST" | grep -q 'META-INF/jars/jcodec' || { echo "::error::bundled JCodec jars missing"; exit 1; }
+          # every mixin class named in the mixin config must exist in the JAR
+          for m in $(python3 -c "import json;d=json.load(open('src/main/resources/screen_recorder.mixins.json'));print(' '.join(d.get('client',[])+d.get('mixins',[])+d.get('server',[])))"); do
+            echo "$LIST" | grep -qx "com/ahmed/screenrecorder/mixin/${m}.class" || { echo "::error::mixin class missing: $m"; exit 1; }
+          done
+          # no credentials may ever be inside a release JAR
+          rm -rf /tmp/jarcheck && mkdir /tmp/jarcheck && unzip -q "$JAR" -d /tmp/jarcheck
+          if grep -rIlE 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}' /tmp/jarcheck; then
+            echo "::error::a GitHub token pattern was found inside the JAR"; exit 1
+          fi
+          (cd build/libs && sha256sum "$(basename "$JAR")" > "$(basename "$JAR").sha256" && cat "$(basename "$JAR").sha256")
+          echo "jar_name=$(basename "$JAR")" >> "$GITHUB_OUTPUT"
+          echo "All JAR checks passed."
+
+      - name: Upload verified JAR
         uses: actions/upload-artifact@v4
         with:
           name: OBS-Mod-JAR
           compression-level: 0
+          if-no-files-found: error
           path: |
-            build/libs/OBS-1.21.11.jar
+            build/libs/${{ steps.verify.outputs.jar_name }}
+            build/libs/${{ steps.verify.outputs.jar_name }}.sha256
 
-      - name: Publish Direct Downloadable OBS-1.21.11.jar to GitHub Releases
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report
+          if-no-files-found: ignore
+          path: build/reports/tests/test
+
+  release:
+    needs: build
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Decide release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then echo "::error::release_tag is required to publish a release"; exit 1; fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::tag must look like v1.2.3"; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download verified JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: OBS-Mod-JAR
+          path: dist
+
+      - name: Create GitHub Release with the verified JAR
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: "OBS Studio Mod 1.21.11 (Direct JAR Download)"
-          files: build/libs/OBS-1.21.11.jar
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "OBS Studio Mod ${{ steps.tag.outputs.tag }} (Minecraft 1.21.11)"
+          files: |
+            dist/*.jar
+            dist/*.sha256
+          generate_release_notes: true
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
