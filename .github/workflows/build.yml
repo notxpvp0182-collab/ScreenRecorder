@@ -92,6 +92,30 @@ jobs:
       - name: Build and test with Gradle
         run: gradle build --no-daemon --stacktrace
 
+      - name: Verify tests really ran (nothing skipped, nothing missing)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, sys, os
+          import xml.etree.ElementTree as ET
+          total = skipped = failed = 0
+          names = set()
+          for f in glob.glob('build/test-results/test/*.xml'):
+              r = ET.parse(f).getroot()
+              total += int(r.get('tests', 0))
+              skipped += int(r.get('skipped', 0))
+              failed += int(r.get('failures', 0)) + int(r.get('errors', 0))
+              names.add(r.get('name'))
+          line = f"tests={total} skipped={skipped} failed={failed} classes={sorted(names)}"
+          print(line)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write("### Test result\n" + line + "\n")
+          need = {'com.ahmed.screenrecorder.ffmpeg.DetectionParsingTest',
+                  'com.ahmed.screenrecorder.ffmpeg.FFmpegIntegrationTest'}
+          if total < 13 or skipped > 0 or failed > 0 or not need <= names:
+              sys.exit("ERROR: tests were skipped, failed or are missing")
+          PY
+
       - name: Verify the built JAR
         id: verify
         run: |
